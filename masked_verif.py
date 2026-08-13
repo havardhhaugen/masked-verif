@@ -1,6 +1,9 @@
 import xarray as xr
 import numpy as np
 import argparse
+from sklearn.neighbors import BallTree
+
+_EARTH_RADIUS_KM = 6371.0
 
 def find_valid_locations(
         ds_template: xr.Dataset,
@@ -17,42 +20,24 @@ def find_valid_locations(
     lat_mask = ds_mask['latitude'].values.flatten()
     mask = ds_mask[mask_variable].values.flatten()
 
-    # For each point in the template dataset, find the closest point in the mask dataset
-    valid_locations = []
-    for loc, (lon_t, lat_t) in zip(locations, zip(lon_template, lat_template)):
-        d = haversine_distance(lon_t, lat_t, lon_mask, lat_mask).flatten()
-        min_idx = np.unravel_index(np.argmin(d), d.shape)
-        if d[min_idx] <= cutoff:
-            if mask[min_idx] == mask_value:
-                valid_locations.append(loc)
+    # Build a BallTree on all mask points using the haversine metric.
+    # BallTree expects coordinates in radians as (lat, lon) column pairs.
+    mask_coords = np.deg2rad(np.column_stack([lat_mask, lon_mask]))
+    tree = BallTree(mask_coords, metric='haversine')
+
+    template_coords = np.deg2rad(np.column_stack([lat_template, lon_template]))
+
+    # Single vectorised nearest-neighbour query for all template points.
+    # Distances are returned in radians; convert to km for the cutoff check.
+    dist_rad, ind = tree.query(template_coords, k=1)
+    dist_km = dist_rad[:, 0] * _EARTH_RADIUS_KM
+    nearest_idx = ind[:, 0]
+
+    within_cutoff = dist_km <= cutoff
+    correct_mask = mask[nearest_idx] == mask_value
+    valid_locations = locations[within_cutoff & correct_mask].tolist()
 
     return valid_locations
-
-def haversine_distance(lon1, lat1, lon2, lat2):
-    """
-    Compute haversine distances between two sets of points.
-    lon1, lat1: arrays of shape (n1,) or scalars -> treated as (1,)
-    lon2, lat2: arrays of shape (n2,) or scalars -> treated as (1,)
-    Returns: distance array of shape (n1, n2)
-    """
-    # Convert latitude and longitude from degrees to radians
-    # atleast_1d ensures scalars become shape-(1,) arrays
-    lon1 = np.deg2rad(np.atleast_1d(np.asarray(lon1, dtype=float)))
-    lat1 = np.deg2rad(np.atleast_1d(np.asarray(lat1, dtype=float)))
-    lon2 = np.deg2rad(np.atleast_1d(np.asarray(lon2, dtype=float)))
-    lat2 = np.deg2rad(np.atleast_1d(np.asarray(lat2, dtype=float)))
-
-    # Broadcast to (n1, n2)
-    lon1, lon2 = lon1[:, np.newaxis], lon2[np.newaxis, :]
-    lat1, lat2 = lat1[:, np.newaxis], lat2[np.newaxis, :]
-
-    # Haversine formula
-    dlon = lon2 - lon1
-    dlat = lat2 - lat1
-    a = np.sin(dlat / 2)**2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2)**2
-    c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a))
-    radius_earth_km = 6371  # Radius of the Earth in kilometers
-    return radius_earth_km * c
 
 def __main__():
     parser = argparse.ArgumentParser()
